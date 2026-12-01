@@ -5,9 +5,9 @@ something for them to act on.
 
 ## Status
 
-**Bootstrap only.** This repository holds no implementation yet: no code,
-tests, tooling, services, webhooks or automations. It records the project's
-purpose and proposed constraints while the design is worked out.
+**No implementation yet.** This repository holds no code, tests, tooling,
+services or automations. It records the project's purpose, constraints and
+settled design decisions. The first implementation slice has not been planned.
 
 ## Purpose
 
@@ -18,9 +18,7 @@ wrong (watching the wrong run, missing a rerun, or acting on a stale result).
 ci-lookout aims to do the waiting deterministically, outside any model, and to
 wake an agent with an event-driven handoff only when a CI result needs action.
 
-## Proposed constraints
-
-These are proposals, not an approved architecture.
+## Constraints
 
 - **Deterministic waiting.** Watching CI and deciding whether anything happened
   should not require a model.
@@ -32,20 +30,34 @@ These are proposals, not an approved architecture.
 - **Handoffs only for actionable failures.** An agent is woken when a result
   needs work from it, not for every status change.
 
-## Direction under consideration
+## Design decisions
 
-- GitHub CI events delivered natively to an agent host could remove the need for
-  agents to poll GitHub.
-- Self-hosted GitLab would likely need an adapter to produce equivalent events.
-- Routing a successful run should ideally involve no model at all.
+Decided by the owner on 2026-12-01.
 
-## Unresolved design choices
+- **Language:** Rust.
+- **CI provider:** GitHub Actions first. A GitLab adapter comes later.
+- **Host:** the owner's machine, run as a systemd user service.
+- **CI intake:** poll the GitHub API for the exact runs being watched. No
+  webhooks, so no public endpoint and no webhook authentication.
+- **Registering watches:** one CLI command per watch, naming the exact
+  repository and commit or run. No repository-list config file in the first
+  version.
+- **GitHub authentication:** reuse the existing `gh` CLI login. No dedicated
+  token or GitHub App.
+- **Handoff:** for actionable failures only, run a configured command with the
+  handoff as JSON on stdin.
+- **License:** MIT OR Apache-2.0.
 
-None of the following has been decided:
+## License
 
-- Implementation language and framework
-- Where it runs (service host) and how it is scheduled
-- How incoming webhooks are authenticated
-- How it is configured against CI providers and agent hosts
-- The format and destination of agent handoffs
-- License (none has been chosen yet; until one is, no license is granted)
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in the work by you, as defined in the Apache-2.0 license, shall be
+dual licensed as above, without any additional terms or conditions.
