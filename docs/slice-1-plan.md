@@ -55,13 +55,12 @@ ci-lookout watch --repo owner/name --run <run-id> --handoff "<command>" [--inter
 
 ## Which conclusions are actionable
 
-> **Proposal for the owner to confirm in review.**
+Decided by the owner on 2026-12-01.
 
-- **Actionable** (handoff runs): `failure`, `timed_out`, `cancelled`.
+- **Actionable** (handoff runs): `failure`, `timed_out`, `cancelled`, and any
+  unrecognised conclusion (such as `startup_failure`, `action_required` or
+  `stale`), so nothing is silently dropped.
 - **Not actionable** (exit 0, no handoff): `success`, `skipped`, `neutral`.
-- **Open question:** GitHub also reports `action_required`, `stale` and
-  `startup_failure`. Until the owner decides, slice 1 treats any conclusion
-  outside the lists above as actionable, so nothing is silently dropped.
 
 ## Handoff JSON (schema version 1)
 
@@ -101,8 +100,7 @@ a newline. The example below is pretty-printed for reading.
 }
 ```
 
-`run_attempt` is not in the owner's field list; it is added so a handoff names
-the exact attempt, per the README's exact-identity constraint.
+`run_attempt` is included so reruns, which reuse the run ID, are told apart.
 
 ## Out of scope for slice 1
 
