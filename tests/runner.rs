@@ -277,7 +277,9 @@ fn not_started_signal_and_pre_cancel_are_distinct() {
         RunnerOutcome::NotStarted
     );
     input.cwd = h.dir.path().into();
-    input.command = "kill -TERM $$".into();
+    // Consume through EOF before terminating so this tests signal reporting,
+    // not the race between an early child exit and the parent's stdin write.
+    input.command = "cat >/dev/null; kill -TERM $$".into();
     let result = runner::run(&input, &AtomicBool::new(false));
     assert_eq!(
         result.outcome,
@@ -286,6 +288,7 @@ fn not_started_signal_and_pre_cancel_are_distinct() {
         }
     );
     assert_eq!(result.signal, Some(libc::SIGTERM));
+    assert!(result.stdin_complete);
     input.command = "touch should-not-exist".into();
     assert_eq!(
         runner::run(&input, &AtomicBool::new(true)).outcome,
