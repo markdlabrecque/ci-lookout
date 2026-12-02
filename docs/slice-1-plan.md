@@ -49,8 +49,8 @@ ci-lookout watch --repo owner/name --run <run-id> --handoff "<command>" [--inter
   command's stdin, closes stdin, waits for the command, then exits 1. It exits
   1 even if the handoff command itself fails, and reports the command's exit
   status on stderr.
-- Transient API errors (network errors, HTTP 5xx) are retried at the next
-  poll. Errors that will not fix themselves (401, 403, 404) exit 2.
+- Transient API errors (network errors, HTTP 429 and 5xx) are retried at the
+  next poll. Errors that will not fix themselves (401, 403, 404) exit 2.
 
 ## Which conclusions are actionable
 
