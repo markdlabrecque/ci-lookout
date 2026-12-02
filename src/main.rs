@@ -48,6 +48,24 @@ enum Commands {
     /// Poll registered pinned attempts in the foreground. Stage 1 queues but
     /// never executes actionable deliveries. Stop with Ctrl-C or SIGTERM.
     Daemon,
+    /// Queue one explicit retry using saved immutable inputs; never spawns.
+    Retry {
+        #[arg(long)]
+        delivery: String,
+        #[arg(long)]
+        accept_duplicate_risk: bool,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Record operator confirmation, distinct from command success.
+    Resolve {
+        #[arg(long)]
+        delivery: String,
+        #[arg(long, required = true)]
+        handled: bool,
+        #[arg(long)]
+        reason: String,
+    },
     /// Read local status, including terminal watches; requires no GitHub access.
     Status {
         #[arg(long, conflicts_with = "delivery")]
@@ -231,6 +249,7 @@ fn durable(override_dir: Option<PathBuf>, command: Commands) -> anyhow::Result<(
         Commands::Daemon => {
             let lock = registry::WorkerLock::acquire(&dir)?;
             let mut store = Store::open(&dir)?;
+            store.recover_dispatches(&lock, now())?;
             store.restart_polling(&lock, now())?;
             let source = gh_token()
                 .map(|token| ci_lookout::polling::AttemptGitHub::new(token.0))
@@ -242,6 +261,44 @@ fn durable(override_dir: Option<PathBuf>, command: Commands) -> anyhow::Result<(
                 ci_lookout::polling::poll_once(&mut store, &lock, &source, now)?;
                 sleep(Duration::from_millis(500));
             }
+        }
+        Commands::Retry {
+            delivery,
+            accept_duplicate_risk,
+            reason,
+        } => {
+            let mut store = Store::open(&dir)?;
+            let snapshot = store.delivery(&delivery)?;
+            if accept_duplicate_risk {
+                eprintln!(
+                    "ci-lookout: warning: the previous child may still be running or may already have acted; retry can duplicate effects"
+                );
+            }
+            let queued = store.retry_delivery(
+                &delivery,
+                snapshot.revision,
+                accept_duplicate_risk,
+                reason.as_deref(),
+                now(),
+            )?;
+            println!(
+                "Delivery {} retry durably queued at revision {}; not delivered. Delivery execution is not wired yet.",
+                queued.input.delivery_id, queued.revision
+            );
+        }
+        Commands::Resolve {
+            delivery,
+            handled,
+            reason,
+        } => {
+            let mut store = Store::open(&dir)?;
+            let snapshot = store.delivery(&delivery)?;
+            let resolved =
+                store.resolve_delivery(&delivery, snapshot.revision, handled, &reason, now())?;
+            println!(
+                "Delivery {} resolved_handled by operator; this is not observed command success.",
+                resolved.input.delivery_id
+            );
         }
         Commands::Status {
             watch,
