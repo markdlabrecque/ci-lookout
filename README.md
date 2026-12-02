@@ -38,25 +38,12 @@ ci-lookout resolve --delivery <id> --handled --reason 'operator confirmed handle
 ```
 
 Registration durably accepts local work; it neither checks GitHub nor starts
-monitoring. State defaults to `$XDG_STATE_HOME/ci-lookout` (absolute XDG paths
-only), otherwise `$HOME/.local/state/ci-lookout`. An absolute `--state-dir`
-override selects an independent registry/deduplication domain. Status works
-while the daemon is stopped and never invokes `gh`. Polling uses `gh auth
-token`; blocked watches are rechecked only on explicit daemon restart.
-
-Saved handoffs use `sh -c`, original cwd/PATH, exact JSON plus newline, and
-`CI_LOOKOUT_DELIVERY_ID`. `--handoff-timeout` defaults to 60 seconds covering
-stdin and execution, followed by bounded best-effort process-group cleanup.
-Complete stdin plus exit zero is local command success, not recipient acceptance.
-Failures and crash-ambiguous intents never automatically retry; restart cannot
-prove an old child dead. Retry requires explicit risk acceptance and a reason,
-except a proven `not_started` result. Resolve records operator handling, not
-command success. All retries reuse the same delivery ID and saved inputs.
-
+monitoring. Status works while the daemon is stopped and never invokes `gh`.
 See [slice 2 operation, recovery and limitations](docs/slice-2-operation.md)
-and the [store/API contract](docs/slice-2-recovery.md). Historical stage-1 notes
-remain in [slice-2-stage1.md](docs/slice-2-stage1.md). No service is installed or
-launched automatically, and this is not an exactly-once delivery guarantee.
+for state-directory selection, execution environment, deadlines and safe manual
+recovery, and the [store/API contract](docs/slice-2-recovery.md) for internals.
+No service is installed or launched automatically, and this is not an
+exactly-once delivery guarantee.
 
 ## Purpose
 
@@ -73,7 +60,8 @@ wake an agent with an event-driven handoff only when a CI result needs action.
   should not require a model.
 - **Exact identity.** Every watch and every handoff names the exact repository,
   commit and CI run it concerns, never "the latest run" or a guess.
-- **Deduplication.** The same CI result must not produce repeated handoffs.
+- **Deduplication.** Durable watches suppress automatic repeat handoffs within
+  one registry; foreground `watch` processes have no shared durable deduplication.
 - **No automatic merging.** ci-lookout reports results; it never merges, approves
   or closes anything on its own.
 - **Handoffs only for actionable failures.** An agent is woken when a result
@@ -85,7 +73,8 @@ Decided by the owner on 2026-12-01.
 
 - **Language:** Rust.
 - **CI provider:** GitHub Actions first. A GitLab adapter comes later.
-- **Host:** the owner's machine, run as a systemd user service.
+- **Host:** the owner's machine. A systemd user service is a future goal;
+  current manual operation is documented in the [operation guide](docs/slice-2-operation.md).
 - **CI intake:** poll the GitHub API for the exact runs being watched. No
   webhooks, so no public endpoint and no webhook authentication.
 - **Registering watches:** one CLI command per watch, naming the exact

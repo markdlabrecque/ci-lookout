@@ -4,7 +4,21 @@ This documents the slice-2 store/CLI contract on top of durable polling. The
 runner is now wired through `src/daemon.rs`; see the current [operation guide](slice-2-operation.md).
 The approved [slice-2 plan](slice-2-plan.md) remains authoritative.
 
-## State and safety
+## Storage
+
+`src/registry.rs` owns the durable types and schema. GitHub unsigned IDs are
+stored losslessly as decimal TEXT. Watches are unique by ASCII-normalized
+repository/run/attempt; deliveries are unique by watch foreign key. Watch
+`events` are unique by `(watch_id, revision)`; `worker` holds the diagnostic
+heartbeat. SQL columns support identity/state/revision/due selection, with typed
+snapshots serialized as JSON.
+
+The registry uses a private 0700 state directory and 0600 database/lock; SQLite
+sidecars inherit the database mode. Existing symlink, nonregular or hardlinked
+database/lock/sidecar targets are rejected. Foreign keys, FULL synchronous
+transactions and a five-second busy timeout are enabled. Corruption, unsupported
+versions and unversioned nonempty stores fail closed, never silently replace
+history. Descriptors are close-on-exec (SQLite uses its Unix defaults).
 
 Schema version 2 migrates v1 without changing saved inputs or watch history. It
 adds `delivery_events`, unique by `(delivery_id, revision)`, foreign-keyed to
@@ -13,6 +27,8 @@ acceptance. Existing v1 deliveries receive a `migrated_snapshot` audit entry.
 New pending results receive their audit entry in the same result transaction.
 Audit is available via `Store::delivery_history`, not default status; reasons
 are operator text and are deliberately not printed by status.
+
+## State and safety
 
 Only a lock-owning coordinator can commit dispatch intent or runner facts.
 `recover_dispatches` runs once per acquired OS lock before any claim. It converts

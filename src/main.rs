@@ -1,7 +1,8 @@
-//! `ci-lookout watch`: poll one exact GitHub Actions run until it completes,
-//! and run a handoff command only if it completed in an actionable way.
+//! Foreground watching and durable exact-attempt registration/dispatch.
 //!
-//! Exit codes: 0 no action needed, 1 handoff ran, 2 error.
+//! `watch` exits 0 for no action, 1 after handoff, 2 on error. Durable commands
+//! exit 0 for committed acceptance or a successful status read, 2 on error;
+//! acceptance does not imply monitoring or delivery.
 
 use std::io::Write;
 use std::process::{Command, ExitCode, Stdio};

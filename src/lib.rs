@@ -1,5 +1,5 @@
-//! Decision logic for ci-lookout, kept free of network and process access so
-//! it can be tested against recorded GitHub API responses.
+//! CI decision logic with separate durable registry, polling and execution modules.
+//! The decision functions are independent of network and process access.
 
 pub mod daemon;
 pub mod polling;

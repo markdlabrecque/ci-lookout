@@ -86,8 +86,8 @@ pub struct DeliveryInput {
     pub timeout: u64,
 }
 
-/// Runner facts, not a retry authorization. Stage 2 will execute these inputs
-/// outside the polling loop and transactionally record one of these outcomes.
+/// Runner facts, not a retry authorization. Execution occurs outside the polling
+/// loop; the coordinator transactionally records the outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RunnerOutcome {
@@ -794,7 +794,7 @@ impl Store {
         Ok(())
     }
 
-    /// Internal delivery read seam for the next stage; never printed by status.
+    /// Read saved delivery inputs and state; never printed by status.
     /// Selection alone is NOT dispatch authorization.
     pub fn delivery(&self, id: &str) -> Result<Delivery> {
         let record: String = self
