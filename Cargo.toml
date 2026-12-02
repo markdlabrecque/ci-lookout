@@ -2,7 +2,7 @@
 name = "ci-lookout"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "Deterministic CI monitoring that hands work to AI agents only when there is something to act on"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/markdlabrecque/ci-lookout"
