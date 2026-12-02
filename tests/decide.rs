@@ -200,6 +200,10 @@ fn repo_must_be_owner_slash_name() {
         "owner/",
         "own er/name",
         "o/../x",
+        "../x",
+        "owner/..",
+        "./x",
+        "owner/.",
     ] {
         assert!(validate_repo(bad).is_err(), "{bad:?} should be rejected");
     }

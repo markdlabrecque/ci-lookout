@@ -152,6 +152,8 @@ pub fn next_page_url(link_header: &str) -> Option<String> {
 pub fn validate_repo(repo: &str) -> Result<(), String> {
     let valid_part = |part: &str| {
         !part.is_empty()
+            && part != "."
+            && part != ".."
             && part
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
