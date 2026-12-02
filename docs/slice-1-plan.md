@@ -1,7 +1,6 @@
 # Slice 1 plan: watch one GitHub Actions run
 
-**Status: plan only. Implementation has not started.** The owner approved this
-plan's scope on 2026-12-01. Building it needs a separate go-ahead after review.
+**Status: implemented.** The owner approved this plan's scope on 2026-12-01.
 It builds on the [design decisions](../README.md#design-decisions) in the README.
 
 ## Goal
@@ -50,8 +49,8 @@ ci-lookout watch --repo owner/name --run <run-id> --handoff "<command>" [--inter
   command's stdin, closes stdin, waits for the command, then exits 1. It exits
   1 even if the handoff command itself fails, and reports the command's exit
   status on stderr.
-- Transient API errors (network errors, HTTP 5xx) are retried at the next
-  poll. Errors that will not fix themselves (401, 403, 404) exit 2.
+- Transient API errors (network errors, HTTP 429 and 5xx) are retried at the
+  next poll. Errors that will not fix themselves (401, 403, 404) exit 2.
 
 ## Which conclusions are actionable
 
@@ -130,10 +129,14 @@ pure logic and needs no network or process.
 end-to-end, because only a real run proves the wiring the unit tests cannot:
 the `gh` token, the real API, polling to completion and spawning the handoff.
 
-1. Add a test workflow to ci-lookout, for example
-   `.github/workflows/lookout-e2e-fail.yml`, with one job that runs `exit 1`.
-   Trigger it only by `workflow_dispatch`, so it never fails pushes or PRs.
-2. Start it with `gh workflow run lookout-e2e-fail.yml` and note its run ID.
+1. Add a test workflow to ci-lookout, `.github/workflows/lookout-e2e-fail.yml`,
+   with one job that runs `exit 1`. Trigger it only by pushes to branches
+   named `lookout-e2e/**` and by `workflow_dispatch`, so it never fails PRs or
+   ordinary pushes. The push trigger lets it run before the file reaches the
+   default branch, which `workflow_dispatch` needs.
+2. Start it by pushing a `lookout-e2e/<name>` branch (or, once the file is on
+   the default branch, `gh workflow run lookout-e2e-fail.yml`) and note its run
+   ID. Delete the branch afterwards.
 3. Run `ci-lookout watch --repo markdlabrecque/ci-lookout --run <run-id>
    --handoff 'tee -a /tmp/lookout-handoffs.jsonl' --interval 5`.
 4. Check: exit code 1; the file holds exactly one line; its fields match

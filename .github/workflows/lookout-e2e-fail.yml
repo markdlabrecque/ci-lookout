@@ -1,0 +1,15 @@
+# Fails on purpose: the target for ci-lookout's manual end-to-end check
+# (docs/slice-1-plan.md). It never runs on pull requests or ordinary pushes.
+# Start it by pushing to a branch named lookout-e2e/<anything>, or with
+# `gh workflow run lookout-e2e-fail.yml` once this file is on the default branch.
+name: lookout-e2e-fail
+on:
+  push:
+    branches: ["lookout-e2e/**"]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  always-fails:
+    runs-on: ubuntu-latest
+    steps:
+      - run: exit 1
