@@ -1,12 +1,16 @@
 //! Durable attempt-scoped HTTP adapter and one polling/control iteration.
 //! Existing foreground watch is intentionally independent and unchanged.
 use std::collections::HashSet;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use anyhow::Result;
 use serde::Deserialize;
 
-use crate::registry::{Registration, Store, WorkerLock};
+use crate::registry::{Registration, Store, Watch, WorkerLock};
 use crate::{Decision, Job, Run, decide, next_page_url};
 
 const API_ROOT: &str = "https://api.github.com/";
@@ -47,6 +51,7 @@ pub struct AttemptGitHub {
     agent: ureq::Agent,
     token: String,
     root: String,
+    stop: Option<Arc<AtomicBool>>,
 }
 impl AttemptGitHub {
     pub fn new(token: String) -> Self {
@@ -61,7 +66,18 @@ impl AttemptGitHub {
             .timeout_global(Some(Duration::from_secs(60)))
             .build()
             .into();
-        Self { agent, token, root }
+        Self {
+            agent,
+            token,
+            root,
+            stop: None,
+        }
+    }
+
+    pub fn cancellable(token: String, stop: Arc<AtomicBool>) -> Self {
+        let mut client = Self::new(token);
+        client.stop = Some(stop);
+        client
     }
 
     /// Test-only constructor accepts a controlled loopback HTTP server. There
@@ -76,6 +92,15 @@ impl AttemptGitHub {
         &self,
         url: &str,
     ) -> std::result::Result<(T, Option<String>), PollError> {
+        if self
+            .stop
+            .as_ref()
+            .is_some_and(|stop| stop.load(Ordering::Acquire))
+        {
+            return Err(PollError::transient(
+                "GitHub polling interrupted by daemon shutdown",
+            ));
+        }
         if !url.starts_with(&self.root) {
             return Err(PollError::fatal(
                 "refused request outside trusted API origin",
@@ -219,9 +244,21 @@ impl PollSource for std::result::Result<AttemptGitHub, PollError> {
     }
 }
 
+pub fn poll_watch(
+    store: &mut Store,
+    watch: &Watch,
+    observation: std::result::Result<(Run, Decision), PollError>,
+    observed_at: i64,
+) -> Result<()> {
+    match observation {
+        Ok((run, decision)) => store.observe(watch, &run, decision, observed_at),
+        Err(error) => store.poll_error(watch, error.message, error.permanent, observed_at),
+    }
+}
+
 /// One finite scan. Inject clock for due/error/restart tests; store errors stop
 /// the caller rather than continuing after an uncertain commit. No transaction
-/// spans source.poll(). Pending deliveries are intentionally NOT executed yet.
+/// spans source.poll(). Delivery execution is separately owned by the daemon lane.
 pub fn poll_once(
     store: &mut Store,
     lock: &WorkerLock,
@@ -235,10 +272,7 @@ pub fn poll_once(
     for watch in watches {
         let result = source.poll(&watch.registration);
         let observed_at = clock();
-        match result {
-            Ok((run, decision)) => store.observe(&watch, &run, decision, observed_at)?,
-            Err(error) => store.poll_error(&watch, error.message, error.permanent, observed_at)?,
-        }
+        poll_watch(store, &watch, result, observed_at)?;
         store.heartbeat(lock, observed_at)?;
     }
     Ok(count)

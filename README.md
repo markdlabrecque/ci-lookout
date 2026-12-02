@@ -20,19 +20,21 @@ actionable, it runs `--handoff` once through `sh -c` with the handoff JSON on
 stdin, then exits 1. It exits 0 when no action is needed and 2 on errors. The
 plan documents the handoff JSON and which conclusions are actionable.
 
-**Slice 2, stage 1: durable registration and polling implemented; delivery
-execution/recovery not yet implemented.** The [approved slice 2
-plan](docs/slice-2-plan.md) remains the full target. This first working stage
+**Slice 2: durable polling, bounded handoff and explicit recovery implemented
+for local validation.** The [approved slice 2 plan](docs/slice-2-plan.md)
 adds offline `register`, local `status`, and an explicitly launched foreground
 `daemon` polling an exact run **and required attempt**. Harmless completions
-are terminal; actionable results save the schema-v1 payload and a `pending`
-delivery atomically, but **never execute the command yet**. Foreground `watch`
-is unchanged and does not share durable deduplication.
+are terminal; actionable results atomically save the schema-v1 payload and a
+pending delivery. The daemon commits intent before executing immutable saved
+inputs on one bounded lane, while polling remains independent of a blocked
+handoff. Foreground `watch` is unchanged and does not share durable deduplication.
 
 ```sh
 ci-lookout register --repo owner/name --run <run-id> --attempt <attempt> --handoff '<command>'
 ci-lookout status --json
 ci-lookout daemon  # foreground; stop with Ctrl-C or SIGTERM
+ci-lookout retry --delivery <id> --accept-duplicate-risk --reason 'inspected previous effects'
+ci-lookout resolve --delivery <id> --handled --reason 'operator confirmed handled'
 ```
 
 Registration durably accepts local work; it neither checks GitHub nor starts
@@ -42,10 +44,19 @@ override selects an independent registry/deduplication domain. Status works
 while the daemon is stopped and never invokes `gh`. Polling uses `gh auth
 token`; blocked watches are rechecked only on explicit daemon restart.
 
-See [stage 1 operation and implementation seams](docs/slice-2-stage1.md) for
-limitations, state safety and the next-stage runner/recovery contract. No
-service is installed or launched automatically. This is not full slice 2 or
-an exactly-once delivery guarantee.
+Saved handoffs use `sh -c`, original cwd/PATH, exact JSON plus newline, and
+`CI_LOOKOUT_DELIVERY_ID`. `--handoff-timeout` defaults to 60 seconds covering
+stdin and execution, followed by bounded best-effort process-group cleanup.
+Complete stdin plus exit zero is local command success, not recipient acceptance.
+Failures and crash-ambiguous intents never automatically retry; restart cannot
+prove an old child dead. Retry requires explicit risk acceptance and a reason,
+except a proven `not_started` result. Resolve records operator handling, not
+command success. All retries reuse the same delivery ID and saved inputs.
+
+See [slice 2 operation, recovery and limitations](docs/slice-2-operation.md)
+and the [store/API contract](docs/slice-2-recovery.md). Historical stage-1 notes
+remain in [slice-2-stage1.md](docs/slice-2-stage1.md). No service is installed or
+launched automatically, and this is not an exactly-once delivery guarantee.
 
 ## Purpose
 

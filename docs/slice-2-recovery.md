@@ -1,7 +1,7 @@
 # Durable dispatch and manual recovery
 
-This documents the slice-2 store/CLI stage on top of durable polling. The runner
-is not yet wired at this commit; the daemon still never executes a delivery.
+This documents the slice-2 store/CLI contract on top of durable polling. The
+runner is now wired through `src/daemon.rs`; see the current [operation guide](slice-2-operation.md).
 The approved [slice-2 plan](slice-2-plan.md) remains authoritative.
 
 ## State and safety
@@ -66,7 +66,9 @@ New operations (all return `anyhow::Result`):
 
 - `recover_dispatches(&mut self, &WorkerLock, now: i64) -> usize`: once-per-lock
   startup reconciliation, before selection/claims.
-- `pending_deliveries(&self) -> Vec<Delivery>`: snapshots only, no authorization.
+- `next_pending_delivery(&self) -> Option<Delivery>`: bounded one-row snapshot
+  for the lane. `pending_deliveries(&self) -> Vec<Delivery>` reads all pending
+  snapshots for inspection/tests; neither grants authorization.
 - `claim_delivery(&mut self, &WorkerLock, id: &str, expected_revision: i64,
   now: i64) -> DispatchTicket`: committed intent/count/audit, or no ticket.
 - `DispatchTicket::{input() -> &DeliveryInput, revision() -> i64,
@@ -91,20 +93,27 @@ CancelledNotStarted, StartupUnknown, RetryAuthorized, ResolvedHandled.
 Status remains version 1 and safely exposes pending/active/review/terminal state,
 last facts/errors, count and recovery advice, without command/output/reason text.
 
-## Runner wiring still required
+## Runner wiring
 
-Retain the lock until the runner lane has been cancelled/cleaned up and joined.
-Keep one in-flight ticket in the control thread. After startup recovery, poll CI
-and service a bounded nonblocking execution lane; when idle, select one pending
-snapshot, commit a claim and only then submit saved input. Never hold a SQLite
-transaction across execution. If submission is definitively not accepted,
-cancel the unstarted ticket; if uncertain, hold intent for review. Persist only
-the exact ticket's returned facts. Any store ambiguity must stop new claims,
-cancel/clean up the lane and exit. Do not call recovery again under a live lock.
+`Dispatcher` borrows the OS lock through cancellation/cleanup/join and retains
+one in-flight ticket in the control thread. After startup recovery, the daemon
+polls CI and services a bounded nonblocking execution lane between watches.
+When idle, it selects one snapshot, commits a claim and only then submits saved
+input to `runner::run` on a dedicated thread. No SQLite transaction spans HTTP
+or execution. Failed thread submission or observed shutdown before submission
+cancels as definitively not-started; possible execution remains reviewable.
+Only the exact ticket's returned facts can be persisted. Store ambiguity halts
+new claims, cancels/joins the lane and exits without further writes. Recovery
+never runs twice under a live lock.
 
-The runner must set `CI_LOOKOUT_DELIVERY_ID`, enforce saved stdin/execution
-deadline, suppress raw child output and terminate/reap boundedly. Store tests
-currently prove actual death after intent-before-spawn and failed intent/success
-commits, not side-effect-after-spawn crash windows; integration must add those
-with inert helpers and deterministic pipe/sentinel barriers. No exactly-once,
-recipient acknowledgement, power-loss-everywhere or old-child-dead guarantee.
+The runner sets `CI_LOOKOUT_DELIVERY_ID`, enforces saved stdin/execution deadline,
+suppresses raw child output and attempts bounded termination/reaping. SIGINT and
+SIGTERM set the same shared cancellation flag directly, independent of polling.
+Normal shutdown persists interruption facts; a hard kill leaves intent for
+unknown/manual review. `tests/dispatch.rs` proves real crash windows before
+intent, after intent/before spawn, after spawn/before side effect, after a durable
+side effect with an old child
+still alive, after exit zero/before durable success, after durable success, and
+failed success commit. Inert helpers and socket/stdio barriers replace timing
+assumptions. Exactly-once, recipient acknowledgement, power-loss-everywhere and
+old-child-dead guarantees are deliberately not claimed.

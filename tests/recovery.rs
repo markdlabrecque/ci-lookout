@@ -113,6 +113,15 @@ fn pure_result_and_manual_recovery_policy() {
     let mut timed = result(RunnerOutcome::CommandSucceeded);
     timed.timed_out = true;
     assert_eq!(timed.normalized().outcome, RunnerOutcome::TimedOut);
+    for cause in [RunnerOutcome::Interrupted, RunnerOutcome::StdinError] {
+        let mut facts = result(cause.clone());
+        facts.signal = Some(libc::SIGTERM);
+        assert_eq!(
+            facts.normalized().outcome,
+            cause,
+            "cleanup signal must not replace primary cause"
+        );
+    }
     assert_eq!(
         result(RunnerOutcome::CommandSucceeded).normalized().outcome,
         RunnerOutcome::CommandSucceeded

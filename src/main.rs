@@ -45,8 +45,8 @@ enum Commands {
         #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
         handoff_timeout: u64,
     },
-    /// Poll registered pinned attempts in the foreground. Stage 1 queues but
-    /// never executes actionable deliveries. Stop with Ctrl-C or SIGTERM.
+    /// Poll registered pinned attempts and execute pending handoffs in the
+    /// foreground. Stop with Ctrl-C or SIGTERM (bounded child cleanup).
     Daemon,
     /// Queue one explicit retry using saved immutable inputs; never spawns.
     Retry {
@@ -251,16 +251,19 @@ fn durable(override_dir: Option<PathBuf>, command: Commands) -> anyhow::Result<(
             let mut store = Store::open(&dir)?;
             store.recover_dispatches(&lock, now())?;
             store.restart_polling(&lock, now())?;
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let term = signal_hook::flag::register(signal_hook::consts::SIGTERM, stop.clone())?;
+            let interrupt = signal_hook::flag::register(signal_hook::consts::SIGINT, stop.clone())?;
             let source = gh_token()
-                .map(|token| ci_lookout::polling::AttemptGitHub::new(token.0))
+                .map(|token| ci_lookout::polling::AttemptGitHub::cancellable(token.0, stop.clone()))
                 .map_err(|_| ci_lookout::polling::PollError::authentication());
             eprintln!(
-                "ci-lookout: foreground daemon polling pinned attempts; delivery execution is not implemented in stage 1"
+                "ci-lookout: foreground daemon polling pinned attempts; one bounded handoff lane enabled"
             );
-            loop {
-                ci_lookout::polling::poll_once(&mut store, &lock, &source, now)?;
-                sleep(Duration::from_millis(500));
-            }
+            let result = ci_lookout::daemon::run(&mut store, &lock, &source, stop, now);
+            signal_hook::low_level::unregister(term);
+            signal_hook::low_level::unregister(interrupt);
+            result?;
         }
         Commands::Retry {
             delivery,
@@ -282,7 +285,7 @@ fn durable(override_dir: Option<PathBuf>, command: Commands) -> anyhow::Result<(
                 now(),
             )?;
             println!(
-                "Delivery {} retry durably queued at revision {}; not delivered. Delivery execution is not wired yet.",
+                "Delivery {} retry durably queued at revision {}; not delivered. An explicitly running daemon must dispatch it.",
                 queued.input.delivery_id, queued.revision
             );
         }

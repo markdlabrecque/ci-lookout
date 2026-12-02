@@ -196,25 +196,29 @@ impl RunnerResult {
     /// Conservative pure policy. Zero exit alone does not prove stdin was
     /// delivered; inconsistent not-started facts never authorize risk-free retry.
     pub fn normalized(mut self) -> Self {
-        self.outcome = if self.timed_out {
-            RunnerOutcome::TimedOut
-        } else if let Some(signal) = self.signal {
-            RunnerOutcome::Signal { signal }
-        } else if let Some(code) = self.exit_code.filter(|c| *c != 0) {
-            RunnerOutcome::Nonzero { exit_code: code }
-        } else {
-            match self.outcome {
-                RunnerOutcome::CommandSucceeded if !self.stdin_complete => {
-                    RunnerOutcome::StdinError
+        self.outcome = match self.outcome {
+            RunnerOutcome::CommandSucceeded if self.timed_out => RunnerOutcome::TimedOut,
+            RunnerOutcome::CommandSucceeded if self.signal.is_some() => RunnerOutcome::Signal {
+                signal: self.signal.unwrap(),
+            },
+            RunnerOutcome::CommandSucceeded if self.exit_code.is_some_and(|code| code != 0) => {
+                RunnerOutcome::Nonzero {
+                    exit_code: self.exit_code.unwrap(),
                 }
-                RunnerOutcome::CommandSucceeded if self.exit_code != Some(0) => {
-                    RunnerOutcome::WaitError
-                }
-                RunnerOutcome::NotStarted if self.stdin_complete || self.exit_code.is_some() => {
-                    RunnerOutcome::OutcomeUnknown
-                }
-                outcome => outcome,
             }
+            RunnerOutcome::CommandSucceeded if !self.stdin_complete => RunnerOutcome::StdinError,
+            RunnerOutcome::CommandSucceeded if self.exit_code != Some(0) => {
+                RunnerOutcome::WaitError
+            }
+            RunnerOutcome::NotStarted
+                if self.stdin_complete
+                    || self.exit_code.is_some()
+                    || self.signal.is_some()
+                    || self.timed_out =>
+            {
+                RunnerOutcome::OutcomeUnknown
+            }
+            outcome => outcome,
         };
         self
     }
@@ -868,6 +872,21 @@ impl Store {
         result
     }
 
+    /// One bounded selection for the execution lane. Still not authorization.
+    pub fn next_pending_delivery(&self) -> Result<Option<Delivery>> {
+        let record: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT record FROM deliveries WHERE state='pending' ORDER BY rowid LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        record
+            .map(|json| Ok(serde_json::from_str(&json)?))
+            .transpose()
+    }
+
     /// Snapshot selection only; does not authorize a spawn or increment count.
     pub fn pending_deliveries(&self) -> Result<Vec<Delivery>> {
         let mut stmt = self
@@ -1119,7 +1138,9 @@ impl Store {
                 .map(|json| serde_json::from_str(&json))
                 .transpose()?;
             let recovery_action = match (&w.state, d.as_ref().map(|d| d.state)) {
-                (_, Some(DeliveryState::Pending)) => "queued; runner integration not yet available",
+                (_, Some(DeliveryState::Pending)) => {
+                    "queued for an explicitly running daemon; do not retry while pending"
+                }
                 (_, Some(DeliveryState::DispatchIntent)) => {
                     "active intent; retry/resolve rejected; explicit daemon restart holds unresolved work for review"
                 }
@@ -1184,7 +1205,7 @@ impl Store {
                     .min(i64::MAX as u64) as i64;
                 now.saturating_sub(at).max(0) as u64
             }),
-            diagnostic_note: "Lock and heartbeat are diagnostics, not proof of daemon health. Runner execution is not yet integrated.",
+            diagnostic_note: "Lock and heartbeat are diagnostics, not proof of daemon health. Local command success is not recipient acknowledgement.",
             watches,
         })
     }
