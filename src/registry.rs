@@ -100,6 +100,18 @@ pub enum RunnerOutcome {
     OutcomeUnknown,
 }
 
+/// Runner facts retain secondary observations (e.g. exit 0 after incomplete
+/// stdin) without incorrectly classifying them as command success. Never carry
+/// raw child output or unsanitized IO errors across this interface.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerResult {
+    pub outcome: RunnerOutcome,
+    pub stdin_complete: bool,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub timed_out: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Watch {
     pub id: String,
@@ -121,7 +133,7 @@ pub struct Delivery {
     pub revision: i64,
     pub state: DeliveryState,
     pub dispatch_count: u64,
-    pub outcome: Option<RunnerOutcome>,
+    pub execution: Option<RunnerResult>,
     pub error: Option<String>,
     pub last_transition: i64,
 }
@@ -152,7 +164,7 @@ pub struct DeliveryStatus {
     pub revision: i64,
     pub state: DeliveryState,
     pub dispatch_count: u64,
-    pub outcome: Option<RunnerOutcome>,
+    pub execution: Option<RunnerResult>,
     pub error: Option<String>,
     pub last_transition: i64,
 }
@@ -162,6 +174,7 @@ pub struct Status {
     pub schema_version: u32,
     pub worker_lock_held: bool,
     pub heartbeat_at: Option<i64>,
+    pub heartbeat_age_seconds: Option<u64>,
     pub diagnostic_note: &'static str,
     pub watches: Vec<WatchStatus>,
 }
@@ -231,6 +244,7 @@ fn private_file(path: &Path) -> Result<File> {
 /// inherited descriptors from pinning the lock in a later handoff child.
 pub struct WorkerLock {
     _file: File,
+    dir: PathBuf,
 }
 impl WorkerLock {
     pub fn acquire(dir: &Path) -> Result<Self> {
@@ -238,7 +252,10 @@ impl WorkerLock {
         let file = private_file(&dir.join("worker.lock"))?;
         file.try_lock_exclusive()
             .context("another daemon holds worker.lock (or lock unavailable)")?;
-        Ok(Self { _file: file })
+        Ok(Self {
+            _file: file,
+            dir: fs::canonicalize(dir)?,
+        })
     }
 }
 
@@ -266,7 +283,9 @@ impl Store {
         let mut conn = Connection::open(dir.join("registry.sqlite3"))?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("cannot begin registry initialization; database contention is retryable")?;
         let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         ensure!(
             version == 0 || version == 1,
@@ -295,7 +314,7 @@ impl Store {
             .context("registry initialization commit failed; outcome may be uncertain")?;
         Ok(Self {
             conn,
-            dir: dir.to_owned(),
+            dir: fs::canonicalize(dir)?,
         })
     }
 
@@ -303,7 +322,8 @@ impl Store {
         registration.validate()?;
         let tx = self
             .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("cannot begin registration; database contention is retryable")?;
         let existing: Option<String> = tx
             .query_row(
                 "SELECT record FROM watches WHERE repo_key=? AND run_id=? AND attempt=?",
@@ -366,7 +386,11 @@ impl Store {
 
     /// Resume only polling errors on explicit daemon startup, retaining the
     /// previous diagnostic until a fresh observation replaces it. Never touch deliveries.
-    pub fn restart_polling(&mut self, _lock: &WorkerLock, now: i64) -> Result<()> {
+    pub fn restart_polling(&mut self, lock: &WorkerLock, now: i64) -> Result<()> {
+        ensure!(
+            lock.dir == self.dir,
+            "worker lock belongs to another registry"
+        );
         let watches = {
             let mut stmt = self
                 .conn
@@ -384,7 +408,11 @@ impl Store {
         Ok(())
     }
 
-    pub fn heartbeat(&self, _lock: &WorkerLock, now: i64) -> Result<()> {
+    pub fn heartbeat(&self, lock: &WorkerLock, now: i64) -> Result<()> {
+        ensure!(
+            lock.dir == self.dir,
+            "worker lock belongs to another registry"
+        );
         self.conn.execute("INSERT INTO worker VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET heartbeat=excluded.heartbeat", [now])?;
         Ok(())
     }
@@ -458,7 +486,7 @@ impl Store {
                     revision: 0,
                     state: DeliveryState::Pending,
                     dispatch_count: 0,
-                    outcome: None,
+                    execution: None,
                     error: None,
                     last_transition: now,
                 });
@@ -483,7 +511,8 @@ impl Store {
         new.last_transition = now;
         let tx = self
             .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("cannot begin watch transition; database contention is retryable")?;
         let state = serde_json::to_value(new.state)?
             .as_str()
             .context("invalid state")?
@@ -569,7 +598,7 @@ impl Store {
                     revision: d.revision,
                     state: d.state,
                     dispatch_count: d.dispatch_count,
-                    outcome: d.outcome,
+                    execution: d.execution,
                     error: d.error,
                     last_transition: d.last_transition,
                 }),
@@ -580,7 +609,7 @@ impl Store {
             (watch_id.is_none() && delivery_id.is_none()) || !watches.is_empty(),
             "requested watch/delivery not found"
         );
-        let heartbeat_at = self
+        let heartbeat_at: Option<i64> = self
             .conn
             .query_row("SELECT heartbeat FROM worker WHERE id=1", [], |r| r.get(0))
             .optional()?;
@@ -588,6 +617,14 @@ impl Store {
             schema_version: 1,
             worker_lock_held: lock_held(&self.dir)?,
             heartbeat_at,
+            heartbeat_age_seconds: heartbeat_at.map(|at| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs()
+                    .min(i64::MAX as u64) as i64;
+                now.saturating_sub(at).max(0) as u64
+            }),
             diagnostic_note: "Lock and heartbeat are diagnostics, not proof of daemon health. Stage 1 never executes deliveries.",
             watches,
         })
@@ -603,6 +640,7 @@ pub fn empty_status() -> Status {
         schema_version: 1,
         worker_lock_held: false,
         heartbeat_at: None,
+        heartbeat_age_seconds: None,
         diagnostic_note: "No registry; registration does not start monitoring.",
         watches: Vec::new(),
     }

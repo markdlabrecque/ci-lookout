@@ -92,6 +92,18 @@ fn sqlite_offline_register_reopen_conflict_and_concurrent_registration() {
             & 0o777,
         0o600
     );
+    let conn = rusqlite::Connection::open(dir.join("registry.sqlite3")).unwrap();
+    conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO worker VALUES (1, 100);")
+        .unwrap();
+    assert_eq!(
+        fs::metadata(dir.join("registry.sqlite3-journal"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    conn.execute_batch("ROLLBACK").unwrap();
 }
 
 #[test]
@@ -164,6 +176,8 @@ fn store_rejects_unsafe_targets_and_unknown_or_corrupt_schema() {
     assert!(Store::open(dir).is_err());
     fs::write(dir.join("registry.sqlite3"), "not a SQLite database").unwrap();
     assert!(Store::open(dir).is_err());
+    symlink(&target, dir.join("worker.lock")).unwrap();
+    assert!(WorkerLock::acquire(dir).is_err());
 }
 
 #[test]

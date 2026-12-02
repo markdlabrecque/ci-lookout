@@ -45,6 +45,9 @@ enum Commands {
         #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
         handoff_timeout: u64,
     },
+    /// Poll registered pinned attempts in the foreground. Stage 1 queues but
+    /// never executes actionable deliveries. Stop with Ctrl-C or SIGTERM.
+    Daemon,
     /// Read local status, including terminal watches; requires no GitHub access.
     Status {
         #[arg(long, conflicts_with = "delivery")]
@@ -225,12 +228,32 @@ fn durable(override_dir: Option<PathBuf>, command: Commands) -> anyhow::Result<(
                 watch.id, watch.state
             );
         }
+        Commands::Daemon => {
+            let lock = registry::WorkerLock::acquire(&dir)?;
+            let mut store = Store::open(&dir)?;
+            store.restart_polling(&lock, now())?;
+            let source = gh_token()
+                .map(|token| ci_lookout::polling::AttemptGitHub::new(token.0))
+                .map_err(|_| ci_lookout::polling::PollError::authentication());
+            eprintln!(
+                "ci-lookout: foreground daemon polling pinned attempts; delivery execution is not implemented in stage 1"
+            );
+            loop {
+                ci_lookout::polling::poll_once(&mut store, &lock, &source, now)?;
+                sleep(Duration::from_millis(500));
+            }
+        }
         Commands::Status {
             watch,
             delivery,
             json,
         } => {
-            let status = if !dir.join("registry.sqlite3").try_exists()? {
+            let exists = match std::fs::symlink_metadata(dir.join("registry.sqlite3")) {
+                Ok(_) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e.into()),
+            };
+            let status = if !exists {
                 anyhow::ensure!(
                     watch.is_none() && delivery.is_none(),
                     "requested watch/delivery not found"
@@ -243,8 +266,11 @@ fn durable(override_dir: Option<PathBuf>, command: Commands) -> anyhow::Result<(
                 println!("{}", serde_json::to_string_pretty(&status)?);
             } else {
                 println!(
-                    "{}\nWorker lock held: {}; heartbeat: {:?}",
-                    status.diagnostic_note, status.worker_lock_held, status.heartbeat_at
+                    "{}\nWorker lock held: {}; heartbeat: {:?}; age seconds: {:?}",
+                    status.diagnostic_note,
+                    status.worker_lock_held,
+                    status.heartbeat_at,
+                    status.heartbeat_age_seconds
                 );
                 for watch in status.watches {
                     println!(
@@ -268,7 +294,7 @@ fn durable(override_dir: Option<PathBuf>, command: Commands) -> anyhow::Result<(
                             d.delivery_id,
                             d.state,
                             d.dispatch_count,
-                            d.outcome,
+                            d.execution,
                             d.error,
                             d.last_transition
                         );

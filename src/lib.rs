@@ -1,6 +1,7 @@
 //! Decision logic for ci-lookout, kept free of network and process access so
 //! it can be tested against recorded GitHub API responses.
 
+pub mod polling;
 pub mod registry;
 
 use serde::{Deserialize, Serialize};
