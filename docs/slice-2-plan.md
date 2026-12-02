@@ -198,11 +198,11 @@ other eligible work continues. Keep existing slice-1 HTTP classification
 unless separately changed: transient network/429/5xx versus 401/403/404 errors.
 No indefinite wait on a child or transaction may block the polling loop.
 
-**Remaining material decision for owner review:** how blocked authentication
-or permanent API errors are explicitly resumed after credentials/access are
-fixed. Proposed smallest behavior is to re-evaluate blocked watches on an
-explicit daemon restart, with no new `resume` command; transient errors retry
-on schedule. This is not approval for silently deleting/resetting blocked work.
+**Owner-decided:** re-evaluate watches blocked by authentication or permanent
+GitHub API errors on an explicit daemon restart after credentials/access are
+fixed, with no new `resume` command; transient errors retry on schedule.
+Restart never retries failed or uncertain handoffs: those remain subject to
+explicit manual recovery above. Do not silently delete/reset blocked work.
 Other details (crate selection, schema layout, scan cadence, cleanup grace)
 are implementation choices constrained by the contracts above.
 
