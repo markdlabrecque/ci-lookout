@@ -13,12 +13,7 @@ pub struct Run {
     pub conclusion: Option<String>,
     pub html_url: String,
     pub head_sha: String,
-    #[serde(default = "first_attempt")]
     pub run_attempt: u64,
-}
-
-fn first_attempt() -> u64 {
-    1
 }
 
 /// One page of `GET /repos/{owner}/{repo}/actions/runs/{run_id}/jobs`.
