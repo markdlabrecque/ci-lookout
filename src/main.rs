@@ -8,8 +8,10 @@ use std::process::{Command, ExitCode, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
 
+use ci_lookout::registry::{self, Registration, Store};
 use ci_lookout::{Decision, Handoff, JobsPage, Run, collect_jobs, decide, validate_repo};
 use clap::{Parser, Subcommand};
+use std::path::PathBuf;
 
 const API_ROOT: &str = "https://api.github.com/";
 
@@ -19,12 +21,39 @@ const API_ROOT: &str = "https://api.github.com/";
     about = "Deterministic CI monitoring with handoffs to AI agents"
 )]
 struct Cli {
+    /// Private durable registry directory (must be absolute).
+    #[arg(long, global = true)]
+    state_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Commands,
 }
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Register offline. Does not start a daemon or execute a command.
+    Register {
+        #[arg(long)]
+        repo: String,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        run: u64,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        attempt: u64,
+        #[arg(long)]
+        handoff: String,
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
+        interval: u64,
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
+        handoff_timeout: u64,
+    },
+    /// Read local status, including terminal watches; requires no GitHub access.
+    Status {
+        #[arg(long, conflicts_with = "delivery")]
+        watch: Option<String>,
+        #[arg(long)]
+        delivery: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Poll one GitHub Actions run until it completes; run the handoff
     /// command once if the result is actionable.
     Watch {
@@ -146,13 +175,118 @@ fn gh_token() -> Result<Token, String> {
 }
 
 fn main() -> ExitCode {
-    let Commands::Watch {
+    let cli = Cli::parse();
+    if let Commands::Watch {
         repo,
         run,
         handoff,
         interval,
-    } = Cli::parse().command;
-    ExitCode::from(watch(&repo, run, &handoff, interval))
+    } = cli.command
+    {
+        return ExitCode::from(watch(&repo, run, &handoff, interval));
+    }
+    match durable(cli.state_dir, cli.command) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("ci-lookout: {error:#}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn durable(override_dir: Option<PathBuf>, command: Commands) -> anyhow::Result<()> {
+    let dir = registry::state_dir(
+        override_dir,
+        std::env::var_os("XDG_STATE_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+    )?;
+    match command {
+        Commands::Register {
+            repo,
+            run,
+            attempt,
+            handoff,
+            interval,
+            handoff_timeout,
+        } => {
+            let registration = Registration {
+                repo,
+                run_id: run,
+                attempt,
+                command: handoff,
+                cwd: std::env::current_dir()?,
+                interval,
+                timeout: handoff_timeout,
+            };
+            registration.validate()?;
+            let watch = Store::open(&dir)?.register(registration, now())?;
+            println!(
+                "Registered watch {} ({:?}). Durable acceptance only; monitoring requires an explicitly launched daemon.",
+                watch.id, watch.state
+            );
+        }
+        Commands::Status {
+            watch,
+            delivery,
+            json,
+        } => {
+            let status = if !dir.join("registry.sqlite3").try_exists()? {
+                anyhow::ensure!(
+                    watch.is_none() && delivery.is_none(),
+                    "requested watch/delivery not found"
+                );
+                registry::empty_status()
+            } else {
+                Store::open(&dir)?.status(watch.as_deref(), delivery.as_deref())?
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                println!(
+                    "{}\nWorker lock held: {}; heartbeat: {:?}",
+                    status.diagnostic_note, status.worker_lock_held, status.heartbeat_at
+                );
+                for watch in status.watches {
+                    println!(
+                        "Watch {} github.com/{} run {} attempt {}: {:?}\n  SHA: {:?}; conclusion: {:?}\n  last/next poll: {:?}/{:?}; error: {:?}\n  transition: {}; recovery: {}",
+                        watch.watch_id,
+                        watch.repo,
+                        watch.run_id,
+                        watch.run_attempt,
+                        watch.state,
+                        watch.head_sha,
+                        watch.conclusion,
+                        watch.last_poll,
+                        watch.next_poll,
+                        watch.polling_error,
+                        watch.last_transition,
+                        watch.recovery_action
+                    );
+                    if let Some(d) = watch.delivery {
+                        println!(
+                            "  Delivery {}: {:?}; dispatches: {}; outcome: {:?}; error: {:?}; transition: {}",
+                            d.delivery_id,
+                            d.state,
+                            d.dispatch_count,
+                            d.outcome,
+                            d.error,
+                            d.last_transition
+                        );
+                    }
+                }
+            }
+        }
+        Commands::Watch { .. } => unreachable!(),
+    }
+    Ok(())
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .min(i64::MAX as u64) as i64
 }
 
 fn watch(repo: &str, run_id: u64, handoff_command: &str, interval: u64) -> u8 {

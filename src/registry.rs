@@ -1,0 +1,630 @@
+//! Durable registry. All mutations use short SQLite transactions; no IO to GitHub
+//! or child processes is performed here. IDs are opaque; GitHub u64s use TEXT.
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use fs2::FileExt;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+
+use crate::{Decision, Run, validate_repo};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Registration {
+    pub repo: String,
+    pub run_id: u64,
+    pub attempt: u64,
+    pub command: String,
+    pub cwd: PathBuf,
+    pub interval: u64,
+    pub timeout: u64,
+}
+
+impl Registration {
+    pub fn validate(&self) -> Result<()> {
+        validate_repo(&self.repo).map_err(anyhow::Error::msg)?;
+        ensure!(
+            self.run_id > 0 && self.attempt > 0,
+            "run and attempt must be positive"
+        );
+        ensure!(
+            self.interval > 0 && self.timeout > 0,
+            "interval and timeout must be positive"
+        );
+        ensure!(
+            self.interval <= i64::MAX as u64 && self.timeout <= i64::MAX as u64,
+            "interval and timeout exceed supported duration"
+        );
+        ensure!(self.cwd.is_absolute(), "cwd must be absolute");
+        ensure!(
+            !self.command.trim().is_empty(),
+            "handoff command must not be empty"
+        );
+        Ok(())
+    }
+
+    fn same_settings(&self, other: &Self) -> bool {
+        self.command == other.command
+            && self.cwd == other.cwd
+            && self.interval == other.interval
+            && self.timeout == other.timeout
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchState {
+    Watching,
+    Blocked,
+    NoAction,
+    Actionable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryState {
+    Pending,
+    DispatchIntent,
+    NeedsReview,
+    CommandSucceeded,
+    ResolvedHandled,
+}
+
+/// Frozen runner input. Only the lock-owning coordinator may pass this to a
+/// runner, AFTER committing intent. Payload includes exactly one final newline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryInput {
+    pub delivery_id: String,
+    pub payload: String,
+    pub command: String,
+    pub cwd: PathBuf,
+    pub timeout: u64,
+}
+
+/// Runner facts, not a retry authorization. Stage 2 will execute these inputs
+/// outside the polling loop and transactionally record one of these outcomes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RunnerOutcome {
+    CommandSucceeded,
+    NotStarted,
+    Nonzero { exit_code: i32 },
+    Signal { signal: i32 },
+    TimedOut,
+    StdinError,
+    WaitError,
+    Interrupted,
+    OutcomeUnknown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Watch {
+    pub id: String,
+    pub registration: Registration,
+    pub revision: i64,
+    pub state: WatchState,
+    pub head_sha: Option<String>,
+    pub conclusion: Option<String>,
+    pub last_poll: Option<i64>,
+    pub next_poll: Option<i64>,
+    pub polling_error: Option<String>,
+    pub last_transition: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Delivery {
+    pub input: DeliveryInput,
+    pub watch_id: String,
+    pub revision: i64,
+    pub state: DeliveryState,
+    pub dispatch_count: u64,
+    pub outcome: Option<RunnerOutcome>,
+    pub error: Option<String>,
+    pub last_transition: i64,
+}
+
+/// Default-safe projection: no command, payload, cwd, child output or token.
+#[derive(Debug, Serialize)]
+pub struct WatchStatus {
+    pub watch_id: String,
+    pub host: &'static str,
+    pub repo: String,
+    pub run_id: u64,
+    pub run_attempt: u64,
+    pub state: WatchState,
+    pub revision: i64,
+    pub head_sha: Option<String>,
+    pub conclusion: Option<String>,
+    pub last_poll: Option<i64>,
+    pub next_poll: Option<i64>,
+    pub polling_error: Option<String>,
+    pub last_transition: i64,
+    pub delivery: Option<DeliveryStatus>,
+    pub recovery_action: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeliveryStatus {
+    pub delivery_id: String,
+    pub revision: i64,
+    pub state: DeliveryState,
+    pub dispatch_count: u64,
+    pub outcome: Option<RunnerOutcome>,
+    pub error: Option<String>,
+    pub last_transition: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Status {
+    pub schema_version: u32,
+    pub worker_lock_held: bool,
+    pub heartbeat_at: Option<i64>,
+    pub diagnostic_note: &'static str,
+    pub watches: Vec<WatchStatus>,
+}
+
+pub fn state_dir(
+    override_path: Option<PathBuf>,
+    xdg: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Result<PathBuf> {
+    if let Some(path) = override_path {
+        ensure!(path.is_absolute(), "--state-dir must be absolute");
+        return Ok(path);
+    }
+    if let Some(path) = xdg.filter(|p| p.is_absolute()) {
+        return Ok(path.join("ci-lookout"));
+    }
+    if let Some(path) = home.filter(|p| p.is_absolute()) {
+        return Ok(path.join(".local/state/ci-lookout"));
+    }
+    bail!("no absolute XDG_STATE_HOME or HOME; supply --state-dir")
+}
+
+fn private_dir(path: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(
+        metadata.is_dir() && !metadata.file_type().is_symlink(),
+        "unsafe state directory"
+    );
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+fn check_file(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => ensure!(
+            m.is_file() && !m.file_type().is_symlink() && m.nlink() == 1,
+            "unsafe nonregular, symlink or hardlinked state file: {}",
+            path.display()
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+fn private_file(path: &Path) -> Result<File> {
+    check_file(path)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let m = file.metadata()?;
+    ensure!(m.is_file() && m.nlink() == 1, "unsafe state file");
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    Ok(file)
+}
+
+/// Stable inode lock. Drop releases it; never unlink it. O_CLOEXEC prevents
+/// inherited descriptors from pinning the lock in a later handoff child.
+pub struct WorkerLock {
+    _file: File,
+}
+impl WorkerLock {
+    pub fn acquire(dir: &Path) -> Result<Self> {
+        private_dir(dir)?;
+        let file = private_file(&dir.join("worker.lock"))?;
+        file.try_lock_exclusive()
+            .context("another daemon holds worker.lock (or lock unavailable)")?;
+        Ok(Self { _file: file })
+    }
+}
+
+pub struct Store {
+    conn: Connection,
+    dir: PathBuf,
+}
+impl Store {
+    pub fn open(dir: &Path) -> Result<Self> {
+        ensure!(dir.is_absolute(), "state directory must be absolute");
+        private_dir(dir)?;
+        for name in [
+            "registry.sqlite3",
+            "registry.sqlite3-journal",
+            "registry.sqlite3-wal",
+            "registry.sqlite3-shm",
+        ] {
+            let path = dir.join(name);
+            check_file(&path)?;
+            if path.exists() {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+            }
+        }
+        let _file = private_file(&dir.join("registry.sqlite3"))?;
+        let mut conn = Connection::open(dir.join("registry.sqlite3"))?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        ensure!(
+            version == 0 || version == 1,
+            "unsupported registry schema version {version}"
+        );
+        if version == 0 {
+            let tables: i64 = tx.query_row("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", [], |r| r.get(0))?;
+            ensure!(
+                tables == 0,
+                "unversioned nonempty registry; refusing migration"
+            );
+            tx.execute_batch("CREATE TABLE watches (
+                id TEXT PRIMARY KEY, repo_key TEXT NOT NULL, run_id TEXT NOT NULL, attempt TEXT NOT NULL,
+                revision INTEGER NOT NULL, state TEXT NOT NULL, next_poll INTEGER, record TEXT NOT NULL,
+                UNIQUE(repo_key, run_id, attempt));
+                CREATE TABLE deliveries (
+                id TEXT PRIMARY KEY, watch_id TEXT NOT NULL UNIQUE REFERENCES watches(id),
+                revision INTEGER NOT NULL, state TEXT NOT NULL, record TEXT NOT NULL);
+                CREATE TABLE events (
+                watch_id TEXT NOT NULL REFERENCES watches(id), revision INTEGER NOT NULL,
+                at INTEGER NOT NULL, event TEXT NOT NULL, PRIMARY KEY(watch_id, revision));
+                CREATE TABLE worker (id INTEGER PRIMARY KEY CHECK(id=1), heartbeat INTEGER NOT NULL);
+                PRAGMA user_version=1;")?;
+        }
+        tx.commit()
+            .context("registry initialization commit failed; outcome may be uncertain")?;
+        Ok(Self {
+            conn,
+            dir: dir.to_owned(),
+        })
+    }
+
+    pub fn register(&mut self, registration: Registration, now: i64) -> Result<Watch> {
+        registration.validate()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT record FROM watches WHERE repo_key=? AND run_id=? AND attempt=?",
+                params![
+                    registration.repo.to_ascii_lowercase(),
+                    registration.run_id.to_string(),
+                    registration.attempt.to_string()
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(json) = existing {
+            let watch: Watch = serde_json::from_str(&json)?;
+            ensure!(
+                watch.registration.same_settings(&registration),
+                "identity already registered with conflicting immutable settings"
+            );
+            tx.commit()?;
+            return Ok(watch);
+        }
+        let id: String = tx.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
+        let watch = Watch {
+            id,
+            registration,
+            revision: 0,
+            state: WatchState::Watching,
+            head_sha: None,
+            conclusion: None,
+            last_poll: None,
+            next_poll: Some(now),
+            polling_error: None,
+            last_transition: now,
+        };
+        tx.execute(
+            "INSERT INTO watches VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                watch.id,
+                watch.registration.repo.to_ascii_lowercase(),
+                watch.registration.run_id.to_string(),
+                watch.registration.attempt.to_string(),
+                watch.revision,
+                "watching",
+                watch.next_poll,
+                serde_json::to_string(&watch)?
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO events VALUES (?, 0, ?, 'registered')",
+            params![watch.id, now],
+        )?;
+        tx.commit().context("registration commit failed; outcome may be uncertain; identical registration is safe to retry")?;
+        Ok(watch)
+    }
+
+    pub fn due(&self, now: i64) -> Result<Vec<Watch>> {
+        let mut statement = self.conn.prepare("SELECT record FROM watches WHERE state='watching' AND next_poll<=? ORDER BY next_poll, id")?;
+        let rows = statement.query_map([now], |r| r.get::<_, String>(0))?;
+        rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+    }
+
+    /// Resume only polling errors on explicit daemon startup, retaining the
+    /// previous diagnostic until a fresh observation replaces it. Never touch deliveries.
+    pub fn restart_polling(&mut self, _lock: &WorkerLock, now: i64) -> Result<()> {
+        let watches = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT record FROM watches WHERE state='blocked'")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.map(|r| Ok(serde_json::from_str::<Watch>(&r?)?))
+                .collect::<Result<Vec<_>>>()?
+        };
+        for old in watches {
+            let mut new = old.clone();
+            new.state = WatchState::Watching;
+            new.next_poll = Some(now);
+            self.save_watch(&old, new, None, now, "polling_restart")?;
+        }
+        Ok(())
+    }
+
+    pub fn heartbeat(&self, _lock: &WorkerLock, now: i64) -> Result<()> {
+        self.conn.execute("INSERT INTO worker VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET heartbeat=excluded.heartbeat", [now])?;
+        Ok(())
+    }
+
+    pub fn poll_error(
+        &mut self,
+        old: &Watch,
+        message: &str,
+        permanent: bool,
+        now: i64,
+    ) -> Result<()> {
+        let mut new = old.clone();
+        new.last_poll = Some(now);
+        new.polling_error = Some(message.to_owned());
+        new.state = if permanent {
+            WatchState::Blocked
+        } else {
+            WatchState::Watching
+        };
+        new.next_poll = if permanent {
+            None
+        } else {
+            Some(next_poll(now, old.registration.interval))
+        };
+        self.save_watch(old, new, None, now, "poll_error")
+    }
+
+    pub fn observe(&mut self, old: &Watch, run: &Run, decision: Decision, now: i64) -> Result<()> {
+        ensure!(
+            run.id == old.registration.run_id && run.run_attempt == old.registration.attempt,
+            "pinned run/attempt identity mismatch"
+        );
+        let mut new = old.clone();
+        new.head_sha = Some(run.head_sha.clone());
+        new.conclusion = run.conclusion.clone();
+        new.last_poll = Some(now);
+        new.polling_error = None;
+        let mut delivery = None;
+        let event = match decision {
+            Decision::Running { .. } => {
+                new.next_poll = Some(next_poll(now, old.registration.interval));
+                "poll_running"
+            }
+            Decision::NoAction { .. } => {
+                new.state = WatchState::NoAction;
+                new.next_poll = None;
+                "completed_no_action"
+            }
+            Decision::HandOff(payload) => {
+                ensure!(
+                    payload.run_id == run.id
+                        && payload.run_attempt == run.run_attempt
+                        && payload.repo == old.registration.repo
+                        && payload.head_sha == run.head_sha,
+                    "payload identity mismatch"
+                );
+                new.state = WatchState::Actionable;
+                new.next_poll = None;
+                let id: String =
+                    self.conn
+                        .query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
+                delivery = Some(Delivery {
+                    input: DeliveryInput {
+                        delivery_id: id,
+                        payload: payload.to_line(),
+                        command: old.registration.command.clone(),
+                        cwd: old.registration.cwd.clone(),
+                        timeout: old.registration.timeout,
+                    },
+                    watch_id: old.id.clone(),
+                    revision: 0,
+                    state: DeliveryState::Pending,
+                    dispatch_count: 0,
+                    outcome: None,
+                    error: None,
+                    last_transition: now,
+                });
+                "completed_pending"
+            }
+        };
+        self.save_watch(old, new, delivery, now, event)
+    }
+
+    fn save_watch(
+        &mut self,
+        old: &Watch,
+        mut new: Watch,
+        delivery: Option<Delivery>,
+        now: i64,
+        event: &str,
+    ) -> Result<()> {
+        new.revision = old
+            .revision
+            .checked_add(1)
+            .context("watch revision exhausted")?;
+        new.last_transition = now;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let state = serde_json::to_value(new.state)?
+            .as_str()
+            .context("invalid state")?
+            .to_owned();
+        let changed = tx.execute("UPDATE watches SET revision=?, state=?, next_poll=?, record=? WHERE id=? AND revision=? AND state IN ('watching', 'blocked')",
+            params![new.revision, state, new.next_poll, serde_json::to_string(&new)?, old.id, old.revision])?;
+        ensure!(changed == 1, "stale watch transition rejected");
+        if let Some(delivery) = delivery {
+            tx.execute(
+                "INSERT INTO deliveries VALUES (?, ?, 0, 'pending', ?)",
+                params![
+                    delivery.input.delivery_id,
+                    old.id,
+                    serde_json::to_string(&delivery)?
+                ],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO events VALUES (?, ?, ?, ?)",
+            params![old.id, new.revision, now, event],
+        )?;
+        tx.commit()
+            .context("watch transition commit failed; outcome may be uncertain; stop worker")?;
+        Ok(())
+    }
+
+    /// Internal delivery read seam for the next stage; never printed by status.
+    /// Selection alone is NOT dispatch authorization.
+    pub fn delivery(&self, id: &str) -> Result<Delivery> {
+        let record: String = self
+            .conn
+            .query_row("SELECT record FROM deliveries WHERE id=?", [id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .context("delivery not found")?;
+        Ok(serde_json::from_str(&record)?)
+    }
+
+    pub fn status(&self, watch_id: Option<&str>, delivery_id: Option<&str>) -> Result<Status> {
+        let mut stmt = self.conn.prepare(
+            "SELECT w.record, d.record FROM watches w LEFT JOIN deliveries d ON d.watch_id=w.id
+            WHERE (?1 IS NULL OR w.id=?1) AND (?2 IS NULL OR d.id=?2) ORDER BY w.id",
+        )?;
+        let rows = stmt.query_map(params![watch_id, delivery_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        let mut watches = Vec::new();
+        for row in rows {
+            let (watch, delivery) = row?;
+            let w: Watch = serde_json::from_str(&watch)?;
+            let d: Option<Delivery> = delivery
+                .map(|json| serde_json::from_str(&json))
+                .transpose()?;
+            let recovery_action = match (&w.state, d.as_ref().map(|d| d.state)) {
+                (_, Some(DeliveryState::Pending)) => {
+                    "delivery execution not implemented in stage 1"
+                }
+                (_, Some(DeliveryState::NeedsReview)) => {
+                    "manual review required; retry/resolve not implemented in stage 1"
+                }
+                (WatchState::Blocked, _) => {
+                    "fix GitHub credentials/access and explicitly restart daemon"
+                }
+                _ => "none",
+            };
+            watches.push(WatchStatus {
+                watch_id: w.id,
+                host: "github.com",
+                repo: w.registration.repo,
+                run_id: w.registration.run_id,
+                run_attempt: w.registration.attempt,
+                state: w.state,
+                revision: w.revision,
+                head_sha: w.head_sha,
+                conclusion: w.conclusion,
+                last_poll: w.last_poll,
+                next_poll: w.next_poll,
+                polling_error: w.polling_error,
+                last_transition: w.last_transition,
+                delivery: d.map(|d| DeliveryStatus {
+                    delivery_id: d.input.delivery_id,
+                    revision: d.revision,
+                    state: d.state,
+                    dispatch_count: d.dispatch_count,
+                    outcome: d.outcome,
+                    error: d.error,
+                    last_transition: d.last_transition,
+                }),
+                recovery_action,
+            });
+        }
+        ensure!(
+            (watch_id.is_none() && delivery_id.is_none()) || !watches.is_empty(),
+            "requested watch/delivery not found"
+        );
+        let heartbeat_at = self
+            .conn
+            .query_row("SELECT heartbeat FROM worker WHERE id=1", [], |r| r.get(0))
+            .optional()?;
+        Ok(Status {
+            schema_version: 1,
+            worker_lock_held: lock_held(&self.dir)?,
+            heartbeat_at,
+            diagnostic_note: "Lock and heartbeat are diagnostics, not proof of daemon health. Stage 1 never executes deliveries.",
+            watches,
+        })
+    }
+}
+
+fn next_poll(now: i64, interval: u64) -> i64 {
+    now.saturating_add(interval as i64)
+}
+
+pub fn empty_status() -> Status {
+    Status {
+        schema_version: 1,
+        worker_lock_held: false,
+        heartbeat_at: None,
+        diagnostic_note: "No registry; registration does not start monitoring.",
+        watches: Vec::new(),
+    }
+}
+
+fn lock_held(dir: &Path) -> Result<bool> {
+    let path = dir.join("worker.lock");
+    check_file(&path)?;
+    if !path.exists() {
+        return Ok(false);
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    match file.try_lock_exclusive() {
+        Ok(()) => {
+            FileExt::unlock(&file)?;
+            Ok(false)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(true),
+        Err(e) => Err(e.into()),
+    }
+}
