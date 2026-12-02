@@ -7,7 +7,10 @@ something for them to act on.
 
 **No implementation yet.** This repository holds no code, tests, tooling,
 services or automations. It records the project's purpose, constraints and
-settled design decisions. The first implementation slice has not been planned.
+settled design decisions.
+
+The first implementation slice is planned in
+[docs/slice-1-plan.md](docs/slice-1-plan.md); implementation has not started.
 
 ## Purpose
 
