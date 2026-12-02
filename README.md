@@ -20,6 +20,11 @@ actionable, it runs `--handoff` once through `sh -c` with the handoff JSON on
 stdin, then exits 1. It exits 0 when no action is needed and 2 on errors. The
 plan documents the handoff JSON and which conclusions are actionable.
 
+**Slice 2: planned, not implemented.** The [durable watch registration
+plan](docs/slice-2-plan.md) adds exact run/attempt registration, an explicitly
+launched daemon, SQLite state, status and manual handoff recovery while
+preserving foreground `watch`. No service is installed by this plan.
+
 ## Purpose
 
 AI coding agents often wait on CI by polling: they sleep, check a pipeline,
