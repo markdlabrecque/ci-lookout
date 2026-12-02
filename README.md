@@ -5,12 +5,20 @@ something for them to act on.
 
 ## Status
 
-**No implementation yet.** This repository holds no code, tests, tooling,
-services or automations. It records the project's purpose, constraints and
-settled design decisions.
+**Slice 1: watch one GitHub Actions run.** The first implementation slice,
+planned in [docs/slice-1-plan.md](docs/slice-1-plan.md), runs in the
+foreground and watches one exact run. There is no systemd service yet.
 
-The first implementation slice is planned in
-[docs/slice-1-plan.md](docs/slice-1-plan.md); implementation has not started.
+```sh
+cargo build --release
+ci-lookout watch --repo owner/name --run <run-id> --handoff "<command>" [--interval <seconds>]
+```
+
+It reuses the `gh` login (`gh auth token`) and polls the run every
+`--interval` seconds (default 30) until it completes. If the conclusion is
+actionable, it runs `--handoff` once through `sh -c` with the handoff JSON on
+stdin, then exits 1. It exits 0 when no action is needed and 2 on errors. The
+plan documents the handoff JSON and which conclusions are actionable.
 
 ## Purpose
 
