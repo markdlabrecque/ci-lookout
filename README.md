@@ -20,10 +20,30 @@ actionable, it runs `--handoff` once through `sh -c` with the handoff JSON on
 stdin, then exits 1. It exits 0 when no action is needed and 2 on errors. The
 plan documents the handoff JSON and which conclusions are actionable.
 
-**Slice 2: planned, not implemented.** The [durable watch registration
-plan](docs/slice-2-plan.md) adds exact run/attempt registration, an explicitly
-launched daemon, SQLite state, status and manual handoff recovery while
-preserving foreground `watch`. No service is installed by this plan.
+**Slice 2: durable polling, bounded handoff and explicit recovery implemented
+for local validation.** The [approved slice 2 plan](docs/slice-2-plan.md)
+adds offline `register`, local `status`, and an explicitly launched foreground
+`daemon` polling an exact run **and required attempt**. Harmless completions
+are terminal; actionable results atomically save the schema-v1 payload and a
+pending delivery. The daemon commits intent before executing immutable saved
+inputs on one bounded lane, while polling remains independent of a blocked
+handoff. Foreground `watch` is unchanged and does not share durable deduplication.
+
+```sh
+ci-lookout register --repo owner/name --run <run-id> --attempt <attempt> --handoff '<command>'
+ci-lookout status --json
+ci-lookout daemon  # foreground; stop with Ctrl-C or SIGTERM
+ci-lookout retry --delivery <id> --accept-duplicate-risk --reason 'inspected previous effects'
+ci-lookout resolve --delivery <id> --handled --reason 'operator confirmed handled'
+```
+
+Registration durably accepts local work; it neither checks GitHub nor starts
+monitoring. Status works while the daemon is stopped and never invokes `gh`.
+See [slice 2 operation, recovery and limitations](docs/slice-2-operation.md)
+for state-directory selection, execution environment, deadlines and safe manual
+recovery, and the [store/API contract](docs/slice-2-recovery.md) for internals.
+No service is installed or launched automatically, and this is not an
+exactly-once delivery guarantee.
 
 ## Purpose
 
@@ -40,7 +60,8 @@ wake an agent with an event-driven handoff only when a CI result needs action.
   should not require a model.
 - **Exact identity.** Every watch and every handoff names the exact repository,
   commit and CI run it concerns, never "the latest run" or a guess.
-- **Deduplication.** The same CI result must not produce repeated handoffs.
+- **Deduplication.** Durable watches suppress automatic repeat handoffs within
+  one registry; foreground `watch` processes have no shared durable deduplication.
 - **No automatic merging.** ci-lookout reports results; it never merges, approves
   or closes anything on its own.
 - **Handoffs only for actionable failures.** An agent is woken when a result
@@ -52,7 +73,8 @@ Decided by the owner on 2026-12-01.
 
 - **Language:** Rust.
 - **CI provider:** GitHub Actions first. A GitLab adapter comes later.
-- **Host:** the owner's machine, run as a systemd user service.
+- **Host:** the owner's machine. A systemd user service is a future goal;
+  current manual operation is documented in the [operation guide](docs/slice-2-operation.md).
 - **CI intake:** poll the GitHub API for the exact runs being watched. No
   webhooks, so no public endpoint and no webhook authentication.
 - **Registering watches:** one CLI command per watch, naming the exact

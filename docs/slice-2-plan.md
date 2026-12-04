@@ -1,7 +1,9 @@
 # Slice 2 plan: durable exact-run watches
 
-**Status: plan for review; not implemented.** This consolidates the owner's
-slice 2 decisions following the two planning reports, against slice 1 base
+**Status: approved plan, implemented for local validation.** Current operation
+and limitations are in [slice-2-operation.md](slice-2-operation.md); this is not
+deployment evidence. This consolidates the owner's slice 2 decisions following
+the two planning reports, against slice 1 base
 `4c1bfa70189958aa51132fbae036b882234989ea`. It does not install or enable
 anything. Owner decisions are distinguished below from proposed implementation
 interfaces; merging this plan is not evidence of implementation or deployment.

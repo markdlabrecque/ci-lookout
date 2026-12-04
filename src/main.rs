@@ -1,15 +1,18 @@
-//! `ci-lookout watch`: poll one exact GitHub Actions run until it completes,
-//! and run a handoff command only if it completed in an actionable way.
+//! Foreground watching and durable exact-attempt registration/dispatch.
 //!
-//! Exit codes: 0 no action needed, 1 handoff ran, 2 error.
+//! `watch` exits 0 for no action, 1 after handoff, 2 on error. Durable commands
+//! exit 0 for committed acceptance or a successful status read, 2 on error;
+//! acceptance does not imply monitoring or delivery.
 
 use std::io::Write;
 use std::process::{Command, ExitCode, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
 
+use ci_lookout::registry::{self, Registration, Store};
 use ci_lookout::{Decision, Handoff, JobsPage, Run, collect_jobs, decide, validate_repo};
 use clap::{Parser, Subcommand};
+use std::path::PathBuf;
 
 const API_ROOT: &str = "https://api.github.com/";
 
@@ -19,12 +22,60 @@ const API_ROOT: &str = "https://api.github.com/";
     about = "Deterministic CI monitoring with handoffs to AI agents"
 )]
 struct Cli {
+    /// Private durable registry directory (must be absolute).
+    #[arg(long, global = true)]
+    state_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Commands,
 }
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Register offline. Does not start a daemon or execute a command.
+    Register {
+        #[arg(long)]
+        repo: String,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        run: u64,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        attempt: u64,
+        #[arg(long)]
+        handoff: String,
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
+        interval: u64,
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
+        handoff_timeout: u64,
+    },
+    /// Poll registered pinned attempts and execute pending handoffs in the
+    /// foreground. Stop with Ctrl-C or SIGTERM (bounded child cleanup).
+    Daemon,
+    /// Queue one explicit retry using saved immutable inputs; never spawns.
+    Retry {
+        #[arg(long)]
+        delivery: String,
+        #[arg(long)]
+        accept_duplicate_risk: bool,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Record operator confirmation, distinct from command success.
+    Resolve {
+        #[arg(long)]
+        delivery: String,
+        #[arg(long, required = true)]
+        handled: bool,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Read local status, including terminal watches; requires no GitHub access.
+    Status {
+        #[arg(long, conflicts_with = "delivery")]
+        watch: Option<String>,
+        #[arg(long)]
+        delivery: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Poll one GitHub Actions run until it completes; run the handoff
     /// command once if the result is actionable.
     Watch {
@@ -146,13 +197,183 @@ fn gh_token() -> Result<Token, String> {
 }
 
 fn main() -> ExitCode {
-    let Commands::Watch {
+    let cli = Cli::parse();
+    if let Commands::Watch {
         repo,
         run,
         handoff,
         interval,
-    } = Cli::parse().command;
-    ExitCode::from(watch(&repo, run, &handoff, interval))
+    } = cli.command
+    {
+        return ExitCode::from(watch(&repo, run, &handoff, interval));
+    }
+    match durable(cli.state_dir, cli.command) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("ci-lookout: {error:#}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn durable(override_dir: Option<PathBuf>, command: Commands) -> anyhow::Result<()> {
+    let dir = registry::state_dir(
+        override_dir,
+        std::env::var_os("XDG_STATE_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+    )?;
+    match command {
+        Commands::Register {
+            repo,
+            run,
+            attempt,
+            handoff,
+            interval,
+            handoff_timeout,
+        } => {
+            let registration = Registration {
+                repo,
+                run_id: run,
+                attempt,
+                command: handoff,
+                cwd: std::env::current_dir()?,
+                interval,
+                timeout: handoff_timeout,
+            };
+            registration.validate()?;
+            let watch = Store::open(&dir)?.register(registration, now())?;
+            println!(
+                "Registered watch {} ({:?}). Durable acceptance only; monitoring requires an explicitly launched daemon.",
+                watch.id, watch.state
+            );
+        }
+        Commands::Daemon => {
+            let lock = registry::WorkerLock::acquire(&dir)?;
+            let mut store = Store::open(&dir)?;
+            store.recover_dispatches(&lock, now())?;
+            store.restart_polling(&lock, now())?;
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let term = signal_hook::flag::register(signal_hook::consts::SIGTERM, stop.clone())?;
+            let interrupt = signal_hook::flag::register(signal_hook::consts::SIGINT, stop.clone())?;
+            let source = gh_token()
+                .map(|token| ci_lookout::polling::AttemptGitHub::cancellable(token.0, stop.clone()))
+                .map_err(|_| ci_lookout::polling::PollError::authentication());
+            eprintln!(
+                "ci-lookout: foreground daemon polling pinned attempts; one bounded handoff lane enabled"
+            );
+            let result = ci_lookout::daemon::run(&mut store, &lock, &source, stop, now);
+            signal_hook::low_level::unregister(term);
+            signal_hook::low_level::unregister(interrupt);
+            result?;
+        }
+        Commands::Retry {
+            delivery,
+            accept_duplicate_risk,
+            reason,
+        } => {
+            let mut store = Store::open(&dir)?;
+            let snapshot = store.delivery(&delivery)?;
+            if accept_duplicate_risk {
+                eprintln!(
+                    "ci-lookout: warning: the previous child may still be running or may already have acted; retry can duplicate effects"
+                );
+            }
+            let queued = store.retry_delivery(
+                &delivery,
+                snapshot.revision,
+                accept_duplicate_risk,
+                reason.as_deref(),
+                now(),
+            )?;
+            println!(
+                "Delivery {} retry durably queued at revision {}; not delivered. An explicitly running daemon must dispatch it.",
+                queued.input.delivery_id, queued.revision
+            );
+        }
+        Commands::Resolve {
+            delivery,
+            handled,
+            reason,
+        } => {
+            let mut store = Store::open(&dir)?;
+            let snapshot = store.delivery(&delivery)?;
+            let resolved =
+                store.resolve_delivery(&delivery, snapshot.revision, handled, &reason, now())?;
+            println!(
+                "Delivery {} resolved_handled by operator; this is not observed command success.",
+                resolved.input.delivery_id
+            );
+        }
+        Commands::Status {
+            watch,
+            delivery,
+            json,
+        } => {
+            let exists = match std::fs::symlink_metadata(dir.join("registry.sqlite3")) {
+                Ok(_) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e.into()),
+            };
+            let status = if !exists {
+                anyhow::ensure!(
+                    watch.is_none() && delivery.is_none(),
+                    "requested watch/delivery not found"
+                );
+                registry::empty_status()
+            } else {
+                Store::open(&dir)?.status(watch.as_deref(), delivery.as_deref())?
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&status)?);
+            } else {
+                println!(
+                    "{}\nWorker lock held: {}; heartbeat: {:?}; age seconds: {:?}",
+                    status.diagnostic_note,
+                    status.worker_lock_held,
+                    status.heartbeat_at,
+                    status.heartbeat_age_seconds
+                );
+                for watch in status.watches {
+                    println!(
+                        "Watch {} github.com/{} run {} attempt {}: {:?}\n  SHA: {:?}; conclusion: {:?}\n  last/next poll: {:?}/{:?}; error: {:?}\n  transition: {}; recovery: {}",
+                        watch.watch_id,
+                        watch.repo,
+                        watch.run_id,
+                        watch.run_attempt,
+                        watch.state,
+                        watch.head_sha,
+                        watch.conclusion,
+                        watch.last_poll,
+                        watch.next_poll,
+                        watch.polling_error,
+                        watch.last_transition,
+                        watch.recovery_action
+                    );
+                    if let Some(d) = watch.delivery {
+                        println!(
+                            "  Delivery {}: {:?}; dispatches: {}; outcome: {:?}; error: {:?}; transition: {}",
+                            d.delivery_id,
+                            d.state,
+                            d.dispatch_count,
+                            d.execution,
+                            d.error,
+                            d.last_transition
+                        );
+                    }
+                }
+            }
+        }
+        Commands::Watch { .. } => unreachable!(),
+    }
+    Ok(())
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .min(i64::MAX as u64) as i64
 }
 
 fn watch(repo: &str, run_id: u64, handoff_command: &str, interval: u64) -> u8 {
